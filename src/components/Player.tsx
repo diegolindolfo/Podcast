@@ -1,13 +1,15 @@
-import React, { useEffect, useRef, useState, useMemo } from 'react';
+import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import { 
   Play, Pause, SkipBack, SkipForward, ChevronDown, Clock, 
-  FastForward, ListMusic, Trash2, FileText, Bookmark, ExternalLink 
+  FastForward, ListMusic, Trash2, FileText, Bookmark, ExternalLink, Scissors 
 } from 'lucide-react';
 import { useStore } from '../store';
 import { useShallow } from 'zustand/react/shallow';
 import { getCachedAudioUrl } from '../services/downloader';
 import { splitTextWithTimestamps } from '../utils';
 import { fetchRemoteAudioChapters } from '../services/chapters';
+import { computeListeningDelta } from '../services/stats';
+import { ClipEditorDrawer } from './ClipEditorDrawer';
 import { Chapter } from '../types';
 import { clsx } from 'clsx';
 import { motion, AnimatePresence } from 'motion/react';
@@ -35,7 +37,9 @@ export function Player() {
     reorderQueue,
     clearQueue,
     playNext,
-    settings
+    settings,
+    recordListeningSession,
+    markEpisodeFinished
   } = useStore(useShallow((s) => ({
     currentEpisode: s.currentEpisode,
     setCurrentEpisode: s.setCurrentEpisode,
@@ -59,6 +63,8 @@ export function Player() {
     clearQueue: s.clearQueue,
     playNext: s.playNext,
     settings: s.settings,
+    recordListeningSession: s.recordListeningSession,
+    markEpisodeFinished: s.markEpisodeFinished,
   })));
   
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -69,9 +75,31 @@ export function Player() {
   const [showQueue, setShowQueue] = useState(false);
   const [showNotes, setShowNotes] = useState(false);
   const [showChapters, setShowChapters] = useState(false);
+  const [showClipEditor, setShowClipEditor] = useState(false);
+  const [previewRange, setPreviewRange] = useState<{ start: number; end: number } | null>(null);
   const [id3Chapters, setId3Chapters] = useState<Chapter[]>([]);
   const lastSavedTime = useRef<number>(0);
   const hasRestoredProgress = useRef<boolean>(false);
+  const savedPosBeforeClipRef = useRef<number | null>(null);
+  const lastTickWallRef = useRef<number | null>(null);
+  const lastTickMediaRef = useRef<number | null>(null);
+  const pendingStatsRef = useRef<{
+    podcastId: number;
+    podcastName: string;
+    podcastArtwork: string;
+    realSeconds: number;
+    mediaSeconds: number;
+  } | null>(null);
+
+  const flushListeningStats = useCallback(() => {
+    const pending = pendingStatsRef.current;
+    if (pending && pending.realSeconds >= 1) {
+      pendingStatsRef.current = null;
+      recordListeningSession(pending).catch(console.error);
+    }
+    lastTickWallRef.current = null;
+    lastTickMediaRef.current = null;
+  }, [recordListeningSession]);
 
   // Combine chapters from episode description (RSS) and ID3 tags
   const chapters: Chapter[] = useMemo(() => {
@@ -209,9 +237,45 @@ export function Player() {
     };
   }, [sleepTimer, isPlaying, volume, setIsPlaying, setSleepTimer]);
 
+  // Flush listening stats when tab becomes hidden
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.hidden) {
+        flushListeningStats();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      flushListeningStats();
+    };
+  }, [flushListeningStats]);
+
+  // Accurate stop for clip preview even between timeupdate ticks
+  useEffect(() => {
+    if (!previewRange || !isPlaying) return;
+    const interval = setInterval(() => {
+      const el = audioRef.current;
+      if (!el) return;
+      if (el.currentTime >= previewRange.end) {
+        el.pause();
+        el.currentTime = previewRange.end;
+        setProgress(previewRange.end);
+        setIsPlaying(false);
+      } else {
+        setProgress(el.currentTime);
+      }
+    }, 120);
+    return () => clearInterval(interval);
+  }, [previewRange, isPlaying, setIsPlaying, setProgress]);
+
   useEffect(() => {
     let isSubscribed = true;
     hasRestoredProgress.current = false;
+    flushListeningStats();
+    setPreviewRange(null);
+    setShowClipEditor(false);
+    savedPosBeforeClipRef.current = null;
 
     if (currentEpisode) {
       getCachedAudioUrl(currentEpisode.audioUrl).then(url => {
@@ -243,12 +307,13 @@ export function Player() {
         }
       } else {
         audioRef.current.pause();
+        flushListeningStats();
         if ('mediaSession' in navigator) {
           navigator.mediaSession.playbackState = 'paused';
         }
       }
     }
-  }, [isPlaying, audioSrc, currentEpisode, addToHistory]);
+  }, [isPlaying, audioSrc, currentEpisode, addToHistory, flushListeningStats]);
 
   useEffect(() => {
     if (audioRef.current) {
@@ -260,12 +325,50 @@ export function Player() {
   const handleTimeUpdate = () => {
     if (audioRef.current && currentEpisode) {
       const currentTime = audioRef.current.currentTime;
+
+      if (previewRange) {
+        setProgress(currentTime);
+        if (currentTime >= previewRange.end) {
+          audioRef.current.pause();
+          audioRef.current.currentTime = previewRange.end;
+          setProgress(previewRange.end);
+          setIsPlaying(false);
+        }
+        return;
+      }
+
       setProgress(currentTime);
       
       if (Math.abs(currentTime - lastSavedTime.current) > 5) {
         saveEpisodeProgress(currentEpisode.id, currentTime);
         lastSavedTime.current = currentTime;
         updatePositionState();
+      }
+
+      if (isPlaying && !audioRef.current.paused) {
+        const nowWall = Date.now() / 1000;
+        if (lastTickWallRef.current !== null && lastTickMediaRef.current !== null) {
+          const wallDelta = nowWall - lastTickWallRef.current;
+          const mediaDelta = currentTime - lastTickMediaRef.current;
+          const delta = computeListeningDelta(wallDelta, mediaDelta, playbackRate);
+          if (delta) {
+            const prev = pendingStatsRef.current;
+            pendingStatsRef.current = {
+              podcastId: currentEpisode.podcastId,
+              podcastName: currentEpisode.podcastName,
+              podcastArtwork: currentEpisode.episodeArtwork || currentEpisode.podcastArtwork,
+              realSeconds: (prev?.podcastId === currentEpisode.podcastId ? prev.realSeconds : 0) + delta.realSeconds,
+              mediaSeconds: (prev?.podcastId === currentEpisode.podcastId ? prev.mediaSeconds : 0) + delta.mediaSeconds,
+            };
+            if (pendingStatsRef.current.realSeconds >= 15) {
+              const toFlush = pendingStatsRef.current;
+              pendingStatsRef.current = null;
+              recordListeningSession(toFlush).catch(console.error);
+            }
+          }
+        }
+        lastTickWallRef.current = nowWall;
+        lastTickMediaRef.current = currentTime;
       }
     }
   };
@@ -289,6 +392,8 @@ export function Player() {
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
     const time = Number(e.target.value);
     if (audioRef.current) {
+      lastTickWallRef.current = null;
+      lastTickMediaRef.current = null;
       audioRef.current.currentTime = time;
       setProgress(time);
     }
@@ -296,6 +401,8 @@ export function Player() {
 
   const seekToTime = (time: number) => {
     if (audioRef.current) {
+      lastTickWallRef.current = null;
+      lastTickMediaRef.current = null;
       audioRef.current.currentTime = Math.max(0, Math.min(time, duration || time));
       setProgress(audioRef.current.currentTime);
       setIsPlaying(true);
@@ -340,6 +447,8 @@ export function Player() {
 
   const skip = (amount: number) => {
     if (audioRef.current) {
+      lastTickWallRef.current = null;
+      lastTickMediaRef.current = null;
       audioRef.current.currentTime += amount;
     }
   };
@@ -370,6 +479,45 @@ export function Player() {
     return `${remaining}m`;
   };
 
+  const openClipEditor = () => {
+    setShowClipEditor(true);
+    setShowChapters(false);
+    setShowNotes(false);
+    setShowQueue(false);
+    setShowSpeedMenu(false);
+    setShowTimerMenu(false);
+  };
+
+  const handleStartClipPreview = (start: number, end: number) => {
+    if (audioRef.current) {
+      if (savedPosBeforeClipRef.current === null) {
+        savedPosBeforeClipRef.current = audioRef.current.currentTime;
+      }
+      flushListeningStats();
+      setPreviewRange({ start, end });
+      audioRef.current.currentTime = start;
+      setProgress(start);
+      setIsPlaying(true);
+    }
+  };
+
+  const handleStopClipPreview = () => {
+    setIsPlaying(false);
+  };
+
+  const handleCloseClipEditor = () => {
+    if (previewRange) {
+      setIsPlaying(false);
+      setPreviewRange(null);
+      if (audioRef.current && savedPosBeforeClipRef.current !== null) {
+        audioRef.current.currentTime = savedPosBeforeClipRef.current;
+        setProgress(savedPosBeforeClipRef.current);
+      }
+    }
+    savedPosBeforeClipRef.current = null;
+    setShowClipEditor(false);
+  };
+
   if (!currentEpisode) return null;
 
   return (
@@ -381,12 +529,15 @@ export function Player() {
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleLoadedMetadata}
         onEnded={async () => {
+          flushListeningStats();
           setIsPlaying(false);
-          if (currentEpisode) {
+          if (currentEpisode && !previewRange) {
             await saveEpisodeProgress(currentEpisode.id, 0);
-            await useStore.getState().markEpisodeFinished(currentEpisode.id);
+            await markEpisodeFinished(currentEpisode.id, currentEpisode);
           }
-          await playNext();
+          if (!previewRange) {
+            await playNext();
+          }
         }}
       />
 
@@ -483,7 +634,19 @@ export function Player() {
                   </span>
                 )}
               </div>
-              <div className="w-12" />
+              <button
+                onClick={openClipEditor}
+                title="Compartilhar trecho"
+                aria-label="Compartilhar trecho"
+                className={clsx(
+                  "w-12 h-12 rounded-full flex items-center justify-center transition-colors",
+                  showClipEditor
+                    ? "bg-accent-main text-accent-text"
+                    : "bg-white/5 text-text-muted hover:text-accent-main"
+                )}
+              >
+                <Scissors size={20} />
+              </button>
             </div>
 
             <div className="relative z-10 flex-1 flex flex-col items-center justify-center max-w-sm mx-auto w-full">
@@ -517,7 +680,7 @@ export function Player() {
                 {/* Capítulo Atual em Destaque */}
                 {currentChapter && (
                   <button
-                    onClick={() => { setShowChapters(true); setShowNotes(false); setShowQueue(false); }}
+                    onClick={() => { if (showClipEditor) handleCloseClipEditor(); setShowChapters(true); setShowNotes(false); setShowQueue(false); }}
                     className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-accent-main/10 border border-accent-main/20 text-accent-main text-xs font-bold max-w-full hover:bg-accent-main/20 transition-all"
                   >
                     <Bookmark size={12} className="shrink-0" />
@@ -652,7 +815,7 @@ export function Player() {
                 {chapters.length > 0 && (
                   <div className="relative">
                     <button 
-                      onClick={() => { setShowChapters(!showChapters); setShowNotes(false); setShowQueue(false); setShowSpeedMenu(false); setShowTimerMenu(false); }}
+                      onClick={() => { if (showClipEditor) handleCloseClipEditor(); setShowChapters(!showChapters); setShowNotes(false); setShowQueue(false); setShowSpeedMenu(false); setShowTimerMenu(false); }}
                       className={clsx(
                         "flex items-center gap-1.5 px-3 py-2.5 rounded-full text-[10px] font-black uppercase tracking-widest transition-all shadow-lg",
                         showChapters ? "bg-accent-main text-accent-text" : "bg-accent-main/15 text-accent-main hover:bg-accent-main/25"
@@ -667,7 +830,7 @@ export function Player() {
                 {/* Notas / Descrição */}
                 <div className="relative">
                   <button 
-                    onClick={() => { setShowNotes(!showNotes); setShowChapters(false); setShowQueue(false); setShowSpeedMenu(false); setShowTimerMenu(false); }}
+                    onClick={() => { if (showClipEditor) handleCloseClipEditor(); setShowNotes(!showNotes); setShowChapters(false); setShowQueue(false); setShowSpeedMenu(false); setShowTimerMenu(false); }}
                     className={clsx(
                       "flex items-center gap-1.5 px-3 py-2.5 rounded-full text-[10px] font-black uppercase tracking-widest transition-all shadow-lg",
                       showNotes ? "bg-accent-main text-accent-text" : "bg-white/5 text-text-muted hover:text-text-main"
@@ -678,10 +841,30 @@ export function Player() {
                   </button>
                 </div>
 
+                {/* Trecho Compartilhável */}
+                <div className="relative">
+                  <button
+                    onClick={() => {
+                      if (showClipEditor) {
+                        handleCloseClipEditor();
+                      } else {
+                        openClipEditor();
+                      }
+                    }}
+                    className={clsx(
+                      "flex items-center gap-1.5 px-3 py-2.5 rounded-full text-[10px] font-black uppercase tracking-widest transition-all shadow-lg",
+                      showClipEditor ? "bg-accent-main text-accent-text" : "bg-white/5 text-text-muted hover:text-text-main"
+                    )}
+                  >
+                    <Scissors size={14} />
+                    Trecho
+                  </button>
+                </div>
+
                 {/* Fila */}
                 <div className="relative">
                   <button 
-                    onClick={() => { setShowQueue(!showQueue); setShowChapters(false); setShowNotes(false); setShowSpeedMenu(false); setShowTimerMenu(false); }}
+                    onClick={() => { if (showClipEditor) handleCloseClipEditor(); setShowQueue(!showQueue); setShowChapters(false); setShowNotes(false); setShowSpeedMenu(false); setShowTimerMenu(false); }}
                     className={clsx(
                       "flex items-center gap-1.5 px-3 py-2.5 rounded-full text-[10px] font-black uppercase tracking-widest transition-all shadow-lg",
                       queue.length > 0 ? "bg-accent-main text-accent-text" : "bg-white/5 text-text-muted hover:text-text-main"
@@ -962,6 +1145,24 @@ export function Player() {
                     </div>
                   </div>
                 </motion.div>
+              )}
+            </AnimatePresence>
+
+            {/* Editor de Trecho Compartilhável */}
+            <AnimatePresence>
+              {showClipEditor && (
+                <ClipEditorDrawer
+                  episode={currentEpisode}
+                  currentTime={savedPosBeforeClipRef.current ?? progress}
+                  duration={duration}
+                  chapters={chapters}
+                  currentChapter={currentChapter}
+                  isPreviewPlaying={Boolean(previewRange && isPlaying)}
+                  previewPosition={progress}
+                  onStartPreview={handleStartClipPreview}
+                  onStopPreview={handleStopClipPreview}
+                  onClose={handleCloseClipEditor}
+                />
               )}
             </AnimatePresence>
           </motion.div>

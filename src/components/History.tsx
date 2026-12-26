@@ -1,13 +1,19 @@
 import { useState } from 'react';
 import { useStore } from '../store';
 import { useShallow } from 'zustand/react/shallow';
-import { Play, Pause, Trash2, X, Check, CheckCircle2 } from 'lucide-react';
+import { Play, Pause, Trash2, X, Check, CheckCircle2, BarChart3 } from 'lucide-react';
 import { HistoryIcon } from './CustomIcons';
+import { Stats } from './Stats';
+import { Podcast } from '../types';
 import { clsx } from 'clsx';
 import { parseDurationToSeconds } from '../utils';
 import { motion, AnimatePresence } from 'motion/react';
 
-export function History() {
+interface HistoryProps {
+  onSelectPodcast?: (podcast: Podcast) => void;
+}
+
+export function History({ onSelectPodcast }: HistoryProps) {
   const { history, currentEpisode, isPlaying, setIsPlaying, setCurrentEpisode, clearHistory, savedProgress, finishedAt } = useStore(useShallow((s) => ({
     history: s.history,
     currentEpisode: s.currentEpisode,
@@ -19,6 +25,7 @@ export function History() {
     finishedAt: s.finishedAt,
   })));
   const [showConfirm, setShowConfirm] = useState(false);
+  const [activeTab, setActiveTab] = useState<'history' | 'stats'>('history');
 
   const handlePlay = async (episode: any) => {
     if (currentEpisode?.id === episode.id) {
@@ -31,12 +38,16 @@ export function History() {
 
   return (
     <div className="p-4 pb-36 min-h-screen bg-bg-main">
-      <div className="pt-safe pb-6 flex justify-between items-end">
+      <div className="pt-safe pb-4 flex justify-between items-end">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight text-text-main">Histórico</h1>
-          <p className="text-text-muted text-sm mt-1">Episódios ouvidos recentemente</p>
+          <h1 className="text-3xl font-bold tracking-tight text-text-main">
+            {activeTab === 'history' ? 'Histórico' : 'Estatísticas'}
+          </h1>
+          <p className="text-text-muted text-sm mt-1">
+            {activeTab === 'history' ? 'Episódios ouvidos recentemente' : 'Seu resumo de escuta local'}
+          </p>
         </div>
-        {history.length > 0 && (
+        {activeTab === 'history' && history.length > 0 && (
           <div className="flex items-center gap-2">
             {showConfirm ? (
               <motion.div 
@@ -75,8 +86,38 @@ export function History() {
         )}
       </div>
 
-      {history.length === 0 ? (
-        <div className="flex flex-col items-center justify-center h-[60vh] text-center px-4">
+      {/* Segmented Switcher */}
+      <div className="mb-6 bg-bg-surface p-1 rounded-2xl border border-white/5 grid grid-cols-2 gap-1">
+        <button
+          onClick={() => setActiveTab('history')}
+          className={clsx(
+            'flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider transition-all',
+            activeTab === 'history'
+              ? 'bg-accent-main text-accent-text shadow-md'
+              : 'text-text-muted hover:text-text-main'
+          )}
+        >
+          <HistoryIcon size={16} />
+          <span>Histórico</span>
+        </button>
+        <button
+          onClick={() => setActiveTab('stats')}
+          className={clsx(
+            'flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider transition-all',
+            activeTab === 'stats'
+              ? 'bg-accent-main text-accent-text shadow-md'
+              : 'text-text-muted hover:text-text-main'
+          )}
+        >
+          <BarChart3 size={16} />
+          <span>Estatísticas</span>
+        </button>
+      </div>
+
+      {activeTab === 'stats' ? (
+        <Stats onSelectPodcast={onSelectPodcast} />
+      ) : history.length === 0 ? (
+        <div className="flex flex-col items-center justify-center h-[55vh] text-center px-4">
           <div className="w-24 h-24 bg-bg-surface rounded-full flex items-center justify-center mb-6 border border-border-subtle shadow-2xl">
             <HistoryIcon size={60} className="text-text-muted opacity-50" />
           </div>
