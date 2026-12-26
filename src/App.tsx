@@ -3,7 +3,7 @@ import { Home } from './components/Home';
 import { BottomNav } from './components/BottomNav';
 import { Player } from './components/Player';
 import { useStore } from './store';
-import { Podcast } from './types';
+import { Episode, Podcast, SharedClip } from './types';
 import { deleteDownloadedEpisode, downloadEpisode } from './services/downloader';
 import { parseRssEpisode } from './utils';
 import { getPodcastFeed } from './services/api';
@@ -16,6 +16,7 @@ const Downloads = lazy(() => import('./components/Downloads').then(m => ({ defau
 const History = lazy(() => import('./components/History').then(m => ({ default: m.History })));
 const Settings = lazy(() => import('./components/Settings').then(m => ({ default: m.Settings })));
 const PodcastDetail = lazy(() => import('./components/PodcastDetail').then(m => ({ default: m.PodcastDetail })));
+const ClipPlayer = lazy(() => import('./components/ClipPlayer').then(m => ({ default: m.ClipPlayer })));
 
 // Simple loading spinner for suspense fallback
 const LoadingFallback = () => (
@@ -24,9 +25,21 @@ const LoadingFallback = () => (
   </div>
 );
 
+function getClipRouteFromLocation(): { active: boolean; param: string | null } {
+  if (typeof window === 'undefined') return { active: false, param: null };
+  if (window.location.pathname === '/clip') {
+    const params = new URLSearchParams(window.location.search);
+    return { active: true, param: params.get('d') };
+  }
+  return { active: false, param: null };
+}
+
 export default function App() {
   const [currentTab, setCurrentTab] = useState('home');
   const [selectedPodcast, setSelectedPodcast] = useState<Podcast | null>(null);
+  const [clipRoute, setClipRoute] = useState<{ active: boolean; param: string | null }>(() =>
+    getClipRouteFromLocation()
+  );
 
   // Granular selectors to prevent unnecessary re-renders when playback progress ticks
   const theme = useStore((state) => state.theme);
@@ -48,6 +61,7 @@ export default function App() {
     s.loadSettings();
     s.loadFinishedAt();
     s.loadTheme();
+    s.loadListeningStats();
   }, []);
 
   // Auto-delete logic
@@ -120,15 +134,20 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    if (!window.history.state) {
-      window.history.replaceState({ tab: 'home', podcast: null }, '');
-    } else {
-      if (window.history.state.tab) setCurrentTab(window.history.state.tab);
-      if (window.history.state.podcast !== undefined) setSelectedPodcast(window.history.state.podcast);
+    const initialClip = getClipRouteFromLocation();
+    if (!initialClip.active) {
+      if (!window.history.state) {
+        window.history.replaceState({ tab: 'home', podcast: null }, '');
+      } else {
+        if (window.history.state.tab) setCurrentTab(window.history.state.tab);
+        if (window.history.state.podcast !== undefined) setSelectedPodcast(window.history.state.podcast);
+      }
     }
 
     const handlePopState = (e: PopStateEvent) => {
-      if (e.state) {
+      const nextClip = getClipRouteFromLocation();
+      setClipRoute(nextClip);
+      if (!nextClip.active && e.state) {
         setCurrentTab(e.state.tab || 'home');
         setSelectedPodcast(e.state.podcast || null);
       }
@@ -137,6 +156,34 @@ export default function App() {
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
+
+  const handleOpenFullEpisodeFromClip = async (clip: SharedClip, resumeAt: number) => {
+    const episode: Episode = {
+      id: clip.eid || clip.a,
+      title: clip.t,
+      pubDate: '',
+      description: clip.n || '',
+      audioUrl: clip.a,
+      duration: clip.d ? String(clip.d) : undefined,
+      podcastId: clip.pid || 0,
+      podcastName: clip.p,
+      podcastArtwork: clip.img || '/icon-512.png',
+      episodeArtwork: clip.img,
+      feedUrl: clip.f,
+    };
+    await useStore.getState().playEpisodeAtTime(episode, resumeAt);
+    window.history.replaceState({ tab: 'home', podcast: null }, '', '/');
+    setClipRoute({ active: false, param: null });
+    setCurrentTab('home');
+    setSelectedPodcast(null);
+  };
+
+  const handleExitClipToHome = () => {
+    window.history.replaceState({ tab: 'home', podcast: null }, '', '/');
+    setClipRoute({ active: false, param: null });
+    setCurrentTab('home');
+    setSelectedPodcast(null);
+  };
 
   const handleTabChange = (tab: string) => {
     if (tab === currentTab && !selectedPodcast) return;
@@ -153,6 +200,20 @@ export default function App() {
   const handleBack = () => {
     window.history.back();
   };
+
+  if (clipRoute.active) {
+    return (
+      <div className="bg-bg-main min-h-screen text-text-main font-sans">
+        <Suspense fallback={<LoadingFallback />}>
+          <ClipPlayer
+            encodedParam={clipRoute.param}
+            onOpenFullEpisode={handleOpenFullEpisodeFromClip}
+            onGoHome={handleExitClipToHome}
+          />
+        </Suspense>
+      </div>
+    );
+  }
 
   return (
     <div className="bg-bg-main min-h-screen text-text-main font-sans">
@@ -187,7 +248,7 @@ export default function App() {
                 )}
                 {currentTab === 'search' && <Search onSelectPodcast={handleSelectPodcast} />}
                 {currentTab === 'downloads' && <Downloads />}
-                {currentTab === 'history' && <History />}
+                {currentTab === 'history' && <History onSelectPodcast={handleSelectPodcast} />}
                 {currentTab === 'settings' && <Settings />}
               </Suspense>
             </motion.div>

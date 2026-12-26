@@ -5,6 +5,17 @@
       "destination": "/api"
     },
     {
+      "source": "/clip",
+      "has": [
+        {
+          "type": "header",
+          "key": "user-agent",
+          "value": ".*([Ww]hats[Aa]pp|[Tt]elegram|[Ff]acebook|[Ff]acebot|[Tt]witter|[Dd]iscord|[Ss]lack|[Ll]inked[Ii]n|[Ss]kype|[Vv]iber|[Ss]ignal|[Ss]napchat|[Pp]interest|[Ee]mbedly|[Aa]pplebot|[Gg]ooglebot|[Bb]ingbot|CFNetwork|[Bb]ot|[Cc]rawler|[Ss]pider|[Pp]review|curl|wget).*"
+        }
+      ],
+      "destination": "/api/clip-page"
+    },
+    {
       "source": "/(.*)",
       "destination": "/index.html"
     }

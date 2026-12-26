@@ -14,7 +14,8 @@ import {
   SkipForward,
   Upload,
   Download,
-  Loader2
+  Loader2,
+  BarChart3
 } from 'lucide-react';
 import { 
   DownloadsIcon, 
@@ -23,6 +24,7 @@ import {
 } from './CustomIcons';
 import { deleteDownloadedEpisode } from '../services/downloader';
 import { getPodcastFeed } from '../services/api';
+import { formatListeningTotal } from '../services/stats';
 import { generateOpml, parseOpmlFeeds } from '../utils';
 import { useState, useRef, ReactNode, ChangeEvent } from 'react';
 import { clsx } from 'clsx';
@@ -94,9 +96,11 @@ export function Settings() {
     subscriptions, 
     subscribe,
     history, 
+    listeningStats,
     clearSubscriptions, 
     clearDownloads, 
     clearHistory,
+    clearListeningStats,
     settings,
     updateSettings,
     theme,
@@ -106,16 +110,18 @@ export function Settings() {
     subscriptions: s.subscriptions,
     subscribe: s.subscribe,
     history: s.history,
+    listeningStats: s.listeningStats,
     clearSubscriptions: s.clearSubscriptions,
     clearDownloads: s.clearDownloads,
     clearHistory: s.clearHistory,
+    clearListeningStats: s.clearListeningStats,
     settings: s.settings,
     updateSettings: s.updateSettings,
     theme: s.theme,
     setTheme: s.setTheme,
   })));
   
-  const [confirming, setConfirming] = useState<'downloads' | 'subscriptions' | 'history' | 'images' | 'reset' | null>(null);
+  const [confirming, setConfirming] = useState<'downloads' | 'subscriptions' | 'history' | 'stats' | 'images' | 'reset' | null>(null);
   const [message, setMessage] = useState<{ text: string, type: 'success' | 'error' } | null>(null);
   const [importingOpml, setImportingOpml] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -149,6 +155,12 @@ export function Settings() {
     showMessage('Histórico limpo');
   };
 
+  const handleClearStats = async () => {
+    await clearListeningStats();
+    setConfirming(null);
+    showMessage('Estatísticas limpas');
+  };
+
   const handleClearImageCache = async () => {
     try {
       await caches.delete('podcast-image-cache-v1');
@@ -164,6 +176,7 @@ export function Settings() {
       await handleClearDownloads();
       await clearSubscriptions();
       await clearHistory();
+      await clearListeningStats();
       await updateSettings({ autoDownload: false, autoDelete: false });
       setTheme('default');
       setConfirming(null);
@@ -479,6 +492,25 @@ export function Settings() {
               )
             )}
           </SettingItem>
+          <Divider />
+          <SettingItem 
+            icon={<BarChart3 size={20} />}
+            title="Estatísticas de Escuta"
+            subtitle={`${formatListeningTotal(listeningStats.totalRealSeconds)} registrados`}
+          >
+            {(listeningStats.totalRealSeconds > 0 || listeningStats.episodesCompleted > 0) && (
+              confirming === 'stats' ? (
+                <div className="flex items-center gap-1 bg-bg-surface-hover rounded-lg p-1 border border-border-subtle">
+                  <button onClick={handleClearStats} className="p-1.5 text-red-500 hover:bg-red-500/10 rounded-md"><Check size={16} /></button>
+                  <button onClick={() => setConfirming(null)} className="p-1.5 text-text-muted hover:bg-border-subtle rounded-md"><X size={16} /></button>
+                </div>
+              ) : (
+                <button onClick={() => setConfirming('stats')} className="text-red-500 hover:bg-red-500/10 p-2 rounded-lg transition-all">
+                  <Trash2 size={20} />
+                </button>
+              )
+            )}
+          </SettingItem>
         </Section>
 
         {/* Backup OPML Section */}
@@ -561,6 +593,7 @@ export function Settings() {
                   {confirming === 'subscriptions' && 'Isso removerá todas as suas inscrições permanentemente.'}
                   {confirming === 'downloads' && 'Todos os episódios baixados serão excluídos do dispositivo.'}
                   {confirming === 'history' && 'Seu histórico de reprodução será limpo.'}
+                  {confirming === 'stats' && 'Suas estatísticas de escuta serão zeradas permanentemente.'}
                   {confirming === 'images' && 'O cache de imagens será limpo.'}
                   {confirming === 'reset' && 'Isso apagará TODOS os dados do aplicativo.'}
                 </p>
@@ -576,6 +609,7 @@ export function Settings() {
                       if (confirming === 'subscriptions') await handleClearSubscriptions();
                       if (confirming === 'downloads') await handleClearDownloads();
                       if (confirming === 'history') await handleClearHistory();
+                      if (confirming === 'stats') await handleClearStats();
                       if (confirming === 'images') await handleClearImageCache();
                       if (confirming === 'reset') await handleResetAll();
                     }}

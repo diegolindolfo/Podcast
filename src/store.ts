@@ -1,6 +1,13 @@
 import { create } from 'zustand';
-import { Episode, Podcast, DownloadedEpisode } from './types';
+import { Episode, Podcast, DownloadedEpisode, ListeningStats } from './types';
 import { get, set } from 'idb-keyval';
+import {
+  EMPTY_LISTENING_STATS,
+  getLocalDateKey,
+  mergeListeningSession,
+  normalizeListeningStats,
+  recordCompletedEpisodeStat,
+} from './services/stats';
 
 const MAX_SAVED_PROGRESS = 300;
 const MAX_FINISHED_AT = 500;
@@ -36,8 +43,10 @@ interface PlayerState {
     skipBackward: number;
   };
   finishedAt: Record<string, number>;
+  listeningStats: ListeningStats;
   
   setCurrentEpisode: (episode: Episode | null) => Promise<void>;
+  playEpisodeAtTime: (episode: Episode, startTime: number) => Promise<void>;
   setIsPlaying: (isPlaying: boolean) => void;
   setProgress: (progress: number) => void;
   setDuration: (duration: number) => void;
@@ -65,6 +74,7 @@ interface PlayerState {
   loadHistory: () => Promise<void>;
 
   addToQueue: (episode: Episode) => Promise<void>;
+  addMultipleToQueue: (episodes: Episode[]) => Promise<number>;
   removeFromQueue: (episodeId: string) => Promise<void>;
   clearQueue: () => Promise<void>;
   playNext: () => Promise<void>;
@@ -80,9 +90,20 @@ interface PlayerState {
   loadCurrentEpisode: () => Promise<void>;
   updateSettings: (settings: Partial<PlayerState['settings']>) => Promise<void>;
   loadSettings: () => Promise<void>;
-  markEpisodeFinished: (episodeId: string) => Promise<void>;
+  markEpisodeFinished: (episodeId: string, episode?: Episode) => Promise<void>;
+  markMultipleEpisodesFinished: (episodeIds: string[]) => Promise<void>;
   toggleEpisodeFinished: (episodeId: string) => Promise<void>;
   loadFinishedAt: () => Promise<void>;
+
+  loadListeningStats: () => Promise<void>;
+  recordListeningSession: (session: {
+    podcastId: number;
+    podcastName: string;
+    podcastArtwork: string;
+    realSeconds: number;
+    mediaSeconds: number;
+  }) => Promise<void>;
+  clearListeningStats: () => Promise<void>;
 }
 
 export const useStore = create<PlayerState>((setStore, getStore) => ({
@@ -109,10 +130,35 @@ export const useStore = create<PlayerState>((setStore, getStore) => ({
     skipBackward: 15
   },
   finishedAt: {},
+  listeningStats: { ...EMPTY_LISTENING_STATS, dailySeconds: {}, byPodcast: {} },
 
   setCurrentEpisode: async (episode) => {
     await set('currentEpisode', episode);
     setStore({ currentEpisode: episode });
+  },
+  playEpisodeAtTime: async (episode, startTime) => {
+    const safeStart = isFinite(startTime) && startTime > 0 ? Math.floor(startTime) : 0;
+    const currentProgress = getStore().savedProgress;
+    const { [episode.id]: _oldProg, ...restProg } = currentProgress;
+    const updatedProgress = safeStart > 0
+      ? trimRecord({ ...restProg, [episode.id]: safeStart }, MAX_SAVED_PROGRESS)
+      : restProg;
+    await set('savedProgress', updatedProgress);
+
+    const currentFinished = getStore().finishedAt;
+    if (currentFinished[episode.id] !== undefined) {
+      const { [episode.id]: _oldFin, ...restFin } = currentFinished;
+      await set('finishedAt', restFin);
+      setStore({ finishedAt: restFin });
+    }
+
+    await set('currentEpisode', episode);
+    setStore({
+      savedProgress: updatedProgress,
+      currentEpisode: episode,
+      progress: safeStart,
+      isPlaying: true,
+    });
   },
   setIsPlaying: (isPlaying) => setStore({ isPlaying }),
   setProgress: (progress) => setStore({ progress }),
@@ -220,6 +266,26 @@ export const useStore = create<PlayerState>((setStore, getStore) => ({
     setStore({ queue });
   },
 
+  addMultipleToQueue: async (episodes) => {
+    const { queue: existingQueue, currentEpisode } = getStore();
+    const existingIds = new Set(existingQueue.map(ep => ep.id));
+    if (currentEpisode) existingIds.add(currentEpisode.id);
+
+    const toAdd: Episode[] = [];
+    for (const ep of episodes) {
+      if (!existingIds.has(ep.id)) {
+        existingIds.add(ep.id);
+        toAdd.push(ep);
+      }
+    }
+    if (toAdd.length === 0) return 0;
+
+    const updated = [...existingQueue, ...toAdd];
+    await set('queue', updated);
+    setStore({ queue: updated });
+    return toAdd.length;
+  },
+
   removeFromQueue: async (episodeId) => {
     const queue = getStore().queue.filter(ep => ep.id !== episodeId);
     await set('queue', queue);
@@ -317,11 +383,44 @@ export const useStore = create<PlayerState>((setStore, getStore) => ({
     setStore({ settings });
   },
 
-  markEpisodeFinished: async (episodeId) => {
+  markEpisodeFinished: async (episodeId, episode) => {
+    const wasAlreadyFinished = getStore().finishedAt[episodeId] !== undefined;
     const { [episodeId]: _removed, ...rest } = getStore().finishedAt;
     const updated = trimRecord({ ...rest, [episodeId]: Date.now() }, MAX_FINISHED_AT);
     await set('finishedAt', updated);
     setStore({ finishedAt: updated });
+
+    if (!wasAlreadyFinished) {
+      const nextStats = recordCompletedEpisodeStat(getStore().listeningStats, episode);
+      await set('listeningStats', nextStats);
+      setStore({ listeningStats: nextStats });
+    }
+  },
+
+  markMultipleEpisodesFinished: async (episodeIds) => {
+    if (episodeIds.length === 0) return;
+    const now = Date.now();
+    const nextFinished: Record<string, number> = { ...getStore().finishedAt };
+    const nextProgress: Record<string, number> = { ...getStore().savedProgress };
+    let progressChanged = false;
+
+    for (const id of episodeIds) {
+      delete nextFinished[id];
+      nextFinished[id] = now;
+      if (id in nextProgress) {
+        delete nextProgress[id];
+        progressChanged = true;
+      }
+    }
+
+    const trimmedFinished = trimRecord(nextFinished, MAX_FINISHED_AT);
+    await set('finishedAt', trimmedFinished);
+    if (progressChanged) {
+      await set('savedProgress', nextProgress);
+      setStore({ finishedAt: trimmedFinished, savedProgress: nextProgress });
+    } else {
+      setStore({ finishedAt: trimmedFinished });
+    }
   },
 
   toggleEpisodeFinished: async (episodeId) => {
@@ -341,5 +440,25 @@ export const useStore = create<PlayerState>((setStore, getStore) => ({
   loadFinishedAt: async () => {
     const finishedAt = await get<Record<string, number>>('finishedAt') || {};
     setStore({ finishedAt });
+  },
+
+  loadListeningStats: async () => {
+    const raw = await get<Partial<ListeningStats>>('listeningStats');
+    setStore({ listeningStats: normalizeListeningStats(raw) });
+  },
+
+  recordListeningSession: async (session) => {
+    const nextStats = mergeListeningSession(getStore().listeningStats, {
+      ...session,
+      dateKey: getLocalDateKey(),
+    });
+    await set('listeningStats', nextStats);
+    setStore({ listeningStats: nextStats });
+  },
+
+  clearListeningStats: async () => {
+    const empty = { ...EMPTY_LISTENING_STATS, dailySeconds: {}, byPodcast: {} };
+    await set('listeningStats', empty);
+    setStore({ listeningStats: empty });
   }
 }));

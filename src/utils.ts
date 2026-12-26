@@ -33,6 +33,18 @@ export function formatDuration(duration?: string | number): string {
   return `${minutes} min`;
 }
 
+/** Formats seconds as M:SS or H:MM:SS for clip timestamps and players. */
+export function formatClipTime(seconds: number): string {
+  const safe = isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hours > 0) {
+    return `${hours}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+  }
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
 /** Converts duration (number of seconds or HH:MM:SS / MM:SS string) into total seconds. */
 export function parseDurationToSeconds(duration?: string | number): number | null {
   if (duration === undefined || duration === null || duration === '') return null;
@@ -154,7 +166,8 @@ export function parseRssEpisode(item: any, podcast: Podcast): Episode {
     podcastArtwork: podcast.artworkUrl600,
     episodeArtwork,
     chapters: descChapters.length > 0 ? descChapters : undefined,
-    chaptersUrl: item['podcast:chapters']?.$.url || item['psc:chapters']?.$.url || undefined
+    chaptersUrl: item['podcast:chapters']?.$.url || item['psc:chapters']?.$.url || undefined,
+    feedUrl: podcast.feedUrl
   };
 }
 

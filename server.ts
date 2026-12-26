@@ -2,7 +2,13 @@ import express from 'express';
 import compression from 'compression';
 import path from 'path';
 import { createRequire } from 'module';
-import { apiRouter, registerCacheAdapter } from './api/index';
+import {
+  apiRouter,
+  registerCacheAdapter,
+  isPreviewBotUserAgent,
+  decodeClipParam,
+  renderClipOgHtml
+} from './api/index';
 
 // `npm start` passes --prod so production mode does not depend on NODE_ENV being set
 const isProduction = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
@@ -68,6 +74,27 @@ async function startServer() {
 
   app.use(compression());
   app.use('/api', apiRouter);
+
+  // Mirror Vercel conditional rewrite: serve Open Graph HTML for preview bots on /clip
+  app.get('/clip', (req, res, next) => {
+    const userAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined;
+    if (!isPreviewBotUserAgent(userAgent)) {
+      return next();
+    }
+
+    const encoded = typeof req.query.d === 'string' ? req.query.d : undefined;
+    const rawProto = req.protocol === 'https' ? 'https' : 'http';
+    const rawHost = req.get('host') || `localhost:${PORT}`;
+    const safeHost = rawHost.replace(/[^A-Za-z0-9.\-:]/g, '');
+    const origin = `${rawProto}://${safeHost}`;
+    const canonicalUrl = encoded ? `${origin}/clip?d=${encodeURIComponent(encoded)}` : `${origin}/clip`;
+
+    const clip = decodeClipParam(encoded);
+    res.status(200);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
+    return res.send(renderClipOgHtml(clip, canonicalUrl, origin));
+  });
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');

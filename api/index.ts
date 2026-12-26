@@ -4,6 +4,7 @@ import Parser from 'rss-parser';
 import rateLimit from 'express-rate-limit';
 import dns from 'dns/promises';
 import net from 'net';
+import zlib from 'zlib';
 
 // ============================================================================
 // SSRF Protection & Streaming Helpers
@@ -430,6 +431,228 @@ apiRouter.get('/top', async (req, res) => {
     console.error('Top podcasts error:', error);
     res.status(500).json({ error: 'Failed to fetch top podcasts' });
   }
+});
+
+// ============================================================================
+// Stateless Shared Clip Decoding & Open Graph Preview (Self-Contained)
+// ============================================================================
+
+export interface ServerSharedClip {
+  v: 1;
+  s: number;
+  e: number;
+  a: string;
+  t: string;
+  p: string;
+  img?: string;
+  n?: string;
+  pid?: number;
+  eid?: string;
+  f?: string;
+  d?: number;
+}
+
+const CLIP_MIN_DURATION = 5;
+const CLIP_MAX_DURATION = 600;
+const CLIP_MAX_ENCODED_LEN = 8192;
+const CLIP_MAX_DECOMPRESSED_BYTES = 16384;
+
+const BOT_USER_AGENT_REGEX = /whatsapp|telegram|facebook|facebot|twitter|discord|slack|linkedin|skype|viber|signal|snapchat|pinterest|embedly|applebot|googlebot|bingbot|cfnetwork|\bbot\b|crawler|spider|preview|curl|wget/i;
+
+export function isPreviewBotUserAgent(ua?: string): boolean {
+  if (!ua || typeof ua !== 'string') return false;
+  return BOT_USER_AGENT_REGEX.test(ua);
+}
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isSafeClipHttpUrl(raw?: unknown): raw is string {
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function formatSecondsForOg(seconds: number): string {
+  const safe = isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hours > 0) {
+    return `${hours}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+  }
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function formatClipDurationForOg(durationSec: number): string {
+  const safe = Math.max(0, Math.round(durationSec));
+  if (safe < 60) return `${safe}s`;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+export function decodeClipParam(encoded?: string): ServerSharedClip | null {
+  if (!encoded || typeof encoded !== 'string') return null;
+  const trimmed = encoded.trim();
+  if (trimmed.length < 3 || trimmed.length > CLIP_MAX_ENCODED_LEN) return null;
+
+  try {
+    let utf8Buf: Buffer;
+    if (trimmed.startsWith('z.')) {
+      const b64 = trimmed.slice(2);
+      if (!/^[A-Za-z0-9\-_]+$/.test(b64)) return null;
+      const compressed = Buffer.from(b64, 'base64url');
+      utf8Buf = zlib.inflateRawSync(compressed, { maxOutputLength: CLIP_MAX_DECOMPRESSED_BYTES });
+    } else if (trimmed.startsWith('j.')) {
+      const b64 = trimmed.slice(2);
+      if (!/^[A-Za-z0-9\-_]+$/.test(b64)) return null;
+      utf8Buf = Buffer.from(b64, 'base64url');
+      if (utf8Buf.byteLength > CLIP_MAX_DECOMPRESSED_BYTES) return null;
+    } else {
+      return null;
+    }
+
+    const parsed = JSON.parse(utf8Buf.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    const raw = parsed as Record<string, unknown>;
+
+    if (raw.v !== 1) return null;
+    if (!isSafeClipHttpUrl(raw.a)) return null;
+
+    const s = typeof raw.s === 'number' && isFinite(raw.s) ? Math.floor(raw.s) : NaN;
+    const e = typeof raw.e === 'number' && isFinite(raw.e) ? Math.floor(raw.e) : NaN;
+    if (!Number.isFinite(s) || !Number.isFinite(e) || s < 0 || e <= s) return null;
+    const len = e - s;
+    if (len < CLIP_MIN_DURATION || len > CLIP_MAX_DURATION) return null;
+
+    const t = (typeof raw.t === 'string' ? raw.t.trim().slice(0, 160) : '') || 'Episódio sem título';
+    const p = (typeof raw.p === 'string' ? raw.p.trim().slice(0, 100) : '') || 'Podcast';
+
+    const clip: ServerSharedClip = {
+      v: 1,
+      s,
+      e,
+      a: raw.a.trim(),
+      t,
+      p
+    };
+
+    if (isSafeClipHttpUrl(raw.img)) {
+      clip.img = raw.img.trim();
+    }
+    if (typeof raw.n === 'string' && raw.n.trim()) {
+      clip.n = raw.n.trim().slice(0, 160);
+    }
+    if (typeof raw.pid === 'number' && isFinite(raw.pid) && raw.pid >= 0) {
+      clip.pid = Math.floor(raw.pid);
+    }
+    if (typeof raw.eid === 'string' && raw.eid.trim()) {
+      clip.eid = raw.eid.trim().slice(0, 300);
+    }
+    if (isSafeClipHttpUrl(raw.f)) {
+      clip.f = raw.f.trim();
+    }
+    if (typeof raw.d === 'number' && isFinite(raw.d) && raw.d > 0) {
+      clip.d = Math.floor(raw.d);
+    }
+
+    return clip;
+  } catch {
+    return null;
+  }
+}
+
+export function renderClipOgHtml(
+  clip: ServerSharedClip | null,
+  canonicalUrl: string,
+  origin: string
+): string {
+  const safeOrigin = isSafeClipHttpUrl(origin) ? origin.replace(/\/+$/, '') : 'https://podflow.vercel.app';
+  const safeCanonical = isSafeClipHttpUrl(canonicalUrl) ? canonicalUrl : `${safeOrigin}/clip`;
+
+  let rawTitle = 'PodFlow — Trecho de Podcast';
+  let rawDescription = 'Ouça podcasts e compartilhe trechos no PodFlow.';
+  let rawImage = `${safeOrigin}/icon-512.png`;
+
+  if (clip) {
+    const rangeLabel = `${formatSecondsForOg(clip.s)} – ${formatSecondsForOg(clip.e)}`;
+    const durLabel = formatClipDurationForOg(clip.e - clip.s);
+    rawTitle = `🎧 ${clip.t} (${rangeLabel})`;
+    rawDescription = clip.n
+      ? `"${clip.n}" — ${clip.p} • Trecho de ${durLabel} no PodFlow`
+      : `${clip.p} • Trecho de ${durLabel} (${rangeLabel}) no PodFlow`;
+    if (clip.img && isSafeClipHttpUrl(clip.img)) {
+      rawImage = clip.img;
+    }
+  }
+
+  const title = escapeHtml(rawTitle);
+  const description = escapeHtml(rawDescription);
+  const image = escapeHtml(rawImage);
+  const url = escapeHtml(safeCanonical);
+
+  return `<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>${title}</title>
+    <meta name="description" content="${description}" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="PodFlow" />
+    <meta property="og:title" content="${title}" />
+    <meta property="og:description" content="${description}" />
+    <meta property="og:image" content="${image}" />
+    <meta property="og:url" content="${url}" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="${title}" />
+    <meta name="twitter:description" content="${description}" />
+    <meta name="twitter:image" content="${image}" />
+    <meta name="theme-color" content="#09090b" />
+  </head>
+  <body style="margin:0;padding:32px;font-family:system-ui,-apple-system,sans-serif;background:#09090b;color:#ffffff;text-align:center;">
+    <main style="max-width:480px;margin:0 auto;">
+      <img src="${image}" alt="${title}" style="width:180px;height:180px;border-radius:16px;object-fit:cover;margin-bottom:20px;" />
+      <h1 style="font-size:20px;line-height:1.3;margin:0 0 8px;">${title}</h1>
+      <p style="font-size:14px;color:#a1a1aa;margin:0 0 24px;">${description}</p>
+      <a href="${url}" style="display:inline-block;padding:12px 24px;background:#8b5cf6;color:#ffffff;text-decoration:none;border-radius:12px;font-weight:700;">Ouvir trecho no PodFlow</a>
+    </main>
+  </body>
+</html>`;
+}
+
+apiRouter.get('/clip-page', (req, res) => {
+  const encoded = typeof req.query.d === 'string' ? req.query.d : undefined;
+  const forwardedProto = typeof req.headers['x-forwarded-proto'] === 'string'
+    ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+    : '';
+  const proto = forwardedProto === 'http' || forwardedProto === 'https'
+    ? forwardedProto
+    : (req.protocol === 'http' ? 'http' : 'https');
+
+  const rawHost = typeof req.headers['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host'].split(',')[0].trim()
+    : (req.get('host') || 'podflow.vercel.app');
+  const safeHost = rawHost.replace(/[^A-Za-z0-9.\-:]/g, '') || 'podflow.vercel.app';
+  const origin = `${proto}://${safeHost}`;
+  const canonicalUrl = encoded ? `${origin}/clip?d=${encodeURIComponent(encoded)}` : `${origin}/clip`;
+
+  const clip = decodeClipParam(encoded);
+  res.status(200);
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
+  res.send(renderClipOgHtml(clip, canonicalUrl, origin));
 });
 
 const app = express();
